@@ -1,11 +1,15 @@
-// Replix - minimal Instagram webhook server (test account only)
+// Replix - Instagram webhook server. Reply rules live in Supabase.
+const fs = require('fs');
 const express = require('express');
 const crypto = require('crypto');
 
+// Load .env for local runs (on Render/Vercel the vars come from the dashboard).
+if (typeof process.loadEnvFile === 'function' && fs.existsSync('.env')) process.loadEnvFile('.env');
+
+const supabase = require('./supabase');
+
 const {
   VERIFY_TOKEN,
-  IG_ACCESS_TOKEN,
-  IG_USER_ID,
   APP_SECRET,
   GRAPH_VERSION = 'v24.0',
   PORT = 3000,
@@ -39,16 +43,102 @@ function validSignature(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-async function sendMessage(recipient, text) {
-  const url = `https://graph.facebook.com/${GRAPH_VERSION}/${IG_USER_ID}/messages`;
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${IG_ACCESS_TOKEN}` },
-    body: JSON.stringify({ recipient, message: { text } }),
+// Returns null on success, or an error string on failure.
+async function sendMessage(account, recipient, text) {
+  const url = `https://graph.facebook.com/${GRAPH_VERSION}/${account.ig_user_id}/messages`;
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${account.access_token}` },
+      body: JSON.stringify({ recipient, message: { text } }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return `HTTP ${r.status}: ${JSON.stringify(data.error || data)}`;
+    return null;
+  } catch (err) {
+    return String(err && err.message ? err.message : err);
+  }
+}
+
+async function getAccount(igUserId) {
+  const { data, error } = await supabase
+    .from('accounts')
+    .select('id, ig_user_id, access_token')
+    .eq('ig_user_id', igUserId)
+    .maybeSingle();
+  if (error) throw new Error(`account lookup failed: ${error.message}`);
+  return data;
+}
+
+async function getActiveRules(accountId, triggerType) {
+  const { data, error } = await supabase
+    .from('rules')
+    .select('id, match_type, keyword, reply_text, post_id')
+    .eq('account_id', accountId)
+    .eq('trigger_type', triggerType)
+    .eq('is_active', true)
+    .order('created_at', { ascending: true });
+  if (error) throw new Error(`rules lookup failed: ${error.message}`);
+  return data || [];
+}
+
+function findRule(rules, text, postId) {
+  const t = text.trim().toLowerCase();
+  return rules.find((r) => {
+    if (r.post_id && r.post_id !== postId) return false;
+    const k = r.keyword.trim().toLowerCase();
+    if (!k) return false;
+    return r.match_type === 'exact' ? t === k : t.includes(k);
   });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) console.error('Send failed:', r.status, JSON.stringify(data));
-  else console.log('Sent:', JSON.stringify(data));
+}
+
+// Claim the event before sending. The unique external_id makes Meta's
+// redeliveries (and the one-private-reply-per-comment limit) safe.
+// Returns the event id, or null if this external_id was already handled.
+async function claimEvent(row) {
+  const { data, error } = await supabase.from('events').insert(row).select('id').single();
+  if (error) {
+    if (error.code === '23505') return null; // duplicate
+    throw new Error(`event insert failed: ${error.message}`);
+  }
+  return data.id;
+}
+
+async function finishEvent(eventId, sendError) {
+  const { error } = await supabase
+    .from('events')
+    .update({ status: sendError ? 'failed' : 'sent', error: sendError })
+    .eq('id', eventId);
+  if (error) console.error('Event update failed:', eventId, error.message);
+}
+
+// Shared flow for DMs and comments.
+async function handleIncoming({ igUserId, triggerType, externalId, text, postId, recipient }) {
+  const account = await getAccount(igUserId);
+  if (!account) {
+    console.log('No account for ig_user_id', igUserId, '- ignoring', triggerType);
+    return;
+  }
+
+  const rule = findRule(await getActiveRules(account.id, triggerType), text, postId);
+
+  const eventId = await claimEvent({
+    account_id: account.id,
+    event_type: triggerType,
+    external_id: externalId,
+    rule_id: rule ? rule.id : null,
+    status: rule ? null : 'skipped', // null = in flight until the send finishes
+  });
+  if (!eventId) {
+    console.log('Duplicate', triggerType, externalId, '- already handled');
+    return;
+  }
+  if (!rule) return;
+
+  const sendError = await sendMessage(account, recipient, rule.reply_text);
+  if (sendError) console.error('Send failed for', triggerType, externalId, ':', sendError);
+  else console.log('Replied to', triggerType, externalId, 'via rule', rule.id);
+  await finishEvent(eventId, sendError);
 }
 
 // 2) Meta sends DMs and comments here.
@@ -62,26 +152,47 @@ app.post('/webhook', (req, res) => {
   for (const entry of body.entry) {
     // Direct messages
     for (const m of entry.messaging || []) {
+      const msg = m.message;
       const senderId = m.sender && m.sender.id;
-      const text = m.message && m.message.text;
-      if (!senderId || !text || (m.message && m.message.is_echo)) continue;
-      if (senderId === IG_USER_ID) continue; // ignore our own messages
-      console.log('DM from', senderId, ':', text);
-      if (/^\s*hi\s*$/i.test(text)) {
-        sendMessage({ id: senderId }, 'Hi! This is an auto-reply from Replix.').catch(console.error);
-      }
+      const ourId = (m.recipient && m.recipient.id) || entry.id;
+      if (!msg || msg.is_echo || !msg.text || !msg.mid || !senderId) continue;
+      if (senderId === ourId || senderId === entry.id) continue; // our own messages
+      console.log('DM from', senderId, ':', msg.text);
+      handleIncoming({
+        igUserId: ourId,
+        triggerType: 'dm',
+        externalId: msg.mid,
+        text: msg.text,
+        postId: null,
+        recipient: { id: senderId },
+      }).catch((err) => console.error('DM handling error:', err.message));
     }
-    // Comments (comment -> private DM)
+
+    // Comments (comment -> private reply DM)
     for (const c of entry.changes || []) {
       if (c.field !== 'comments' || !c.value) continue;
-      const { id: commentId, text, from } = c.value;
-      if (from && from.id === IG_USER_ID) continue; // ignore our own comments
+      const { id: commentId, text, from, media } = c.value;
+      if (!commentId || !text) continue;
+      if (from && from.id === entry.id) continue; // our own comments
       console.log('Comment', commentId, ':', text);
-      if (text && /link/i.test(text)) {
-        sendMessage({ comment_id: commentId }, 'Thanks for your comment! Here is the info you asked for.').catch(console.error);
-      }
+      handleIncoming({
+        igUserId: entry.id,
+        triggerType: 'comment',
+        externalId: commentId,
+        text,
+        postId: media && media.id,
+        recipient: { comment_id: commentId },
+      }).catch((err) => console.error('Comment handling error:', err.message));
     }
   }
 });
 
-app.listen(PORT, () => console.log('Replix server listening on', PORT));
+app.listen(PORT, async () => {
+  console.log('Replix server listening on', PORT);
+  const { count, error } = await supabase
+    .from('rules')
+    .select('id', { count: 'exact', head: true })
+    .eq('is_active', true);
+  if (error) console.error('Supabase check failed:', error.message);
+  else console.log('Supabase connected, active rules:', count);
+});
