@@ -60,14 +60,17 @@ async function sendMessage(account, recipient, text) {
   }
 }
 
+// Tokens live in account_secrets (service role only), not on accounts.
 async function getAccount(igUserId) {
   const { data, error } = await supabase
     .from('accounts')
-    .select('id, ig_user_id, access_token')
+    .select('id, ig_user_id, account_secrets(access_token)')
     .eq('ig_user_id', igUserId)
     .maybeSingle();
   if (error) throw new Error(`account lookup failed: ${error.message}`);
-  return data;
+  if (!data) return null;
+  const secret = Array.isArray(data.account_secrets) ? data.account_secrets[0] : data.account_secrets;
+  return { id: data.id, ig_user_id: data.ig_user_id, access_token: secret ? secret.access_token : null };
 }
 
 async function getActiveRules(accountId, triggerType) {
