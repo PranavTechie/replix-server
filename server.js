@@ -12,7 +12,6 @@ const { mountOAuth, startTokenRefreshJob } = require('./oauth');
 const {
   VERIFY_TOKEN,
   APP_SECRET,
-  IG_APP_SECRET,
   GRAPH_VERSION = 'v24.0',
   PORT = 3000,
 } = process.env;
@@ -36,23 +35,20 @@ app.get('/webhook', (req, res) => {
   return res.sendStatus(403);
 });
 
-// Webhooks may be signed with the Meta app secret (APP_SECRET) or, for Instagram Login apps,
-// the Instagram app secret (IG_APP_SECRET). Accept either one that is configured.
+// Meta signs webhook payloads with the Meta app secret (X-Hub-Signature-256).
 function validSignature(req) {
-  const secrets = [APP_SECRET, IG_APP_SECRET].filter(Boolean);
-  if (secrets.length === 0) return true; // skip only if you did not set a secret
+  if (!APP_SECRET) return true; // skip only if you did not set a secret
   const header = req.get('x-hub-signature-256');
   if (!header) return false;
+  const expected = 'sha256=' + crypto.createHmac('sha256', APP_SECRET).update(req.rawBody).digest('hex');
   const a = Buffer.from(header);
-  return secrets.some((secret) => {
-    const b = Buffer.from('sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex'));
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
-  });
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 // Returns null on success, or an error string on failure.
-// Instagram Login tokens (provider 'instagram') only work on graph.instagram.com;
-// Facebook Login tokens (provider 'facebook', the original setup) use graph.facebook.com.
+// Unified Login / Facebook Login tokens (provider 'facebook') use graph.facebook.com.
+// The 'instagram' branch only covers rows created by the earlier Instagram Login flow, if any.
 async function sendMessage(account, recipient, text) {
   const host = account.provider === 'instagram' ? 'graph.instagram.com' : 'graph.facebook.com';
   const url = `https://${host}/${GRAPH_VERSION}/${account.ig_user_id}/messages`;

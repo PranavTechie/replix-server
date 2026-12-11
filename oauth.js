@@ -1,39 +1,43 @@
-// Instagram Login OAuth (connect / disconnect) and the daily token refresh job.
-// Never log tokens, codes or the state secret.
+// Instagram API with Unified Login (Facebook Login for Business configuration):
+// connect / disconnect for dashboard users, plus the daily token check.
+// Docs: developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login
+// Never log tokens, codes or secrets.
 const crypto = require('crypto');
 const supabase = require('./supabase');
 
+// ---------- config (fail fast) ----------
+
+const REQUIRED_ENV = ['META_APP_ID', 'APP_SECRET', 'LOGIN_CONFIG_ID', 'OAUTH_REDIRECT_URI', 'STATE_SECRET', 'DASHBOARD_URL'];
+const missing = REQUIRED_ENV.filter((k) => !process.env[k]);
+if (missing.length) {
+  throw new Error(`Missing required OAuth env vars: ${missing.join(', ')}`);
+}
+
 const {
-  IG_APP_ID,
-  IG_APP_SECRET,
+  META_APP_ID,
+  APP_SECRET,
+  LOGIN_CONFIG_ID,
   OAUTH_REDIRECT_URI,
   STATE_SECRET,
   DASHBOARD_URL,
   GRAPH_VERSION = 'v24.0',
 } = process.env;
 
-const SCOPES = [
-  'instagram_business_basic',
-  'instagram_business_manage_messages',
-  'instagram_business_manage_comments',
-].join(',');
-
-const STATE_TTL_MS = 10 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-const dashboardOrigin = (() => {
-  try {
-    return DASHBOARD_URL ? new URL(DASHBOARD_URL).origin : null;
-  } catch {
-    return null;
-  }
-})();
-
-function oauthConfigured() {
-  return Boolean(IG_APP_ID && IG_APP_SECRET && OAUTH_REDIRECT_URI && STATE_SECRET && dashboardOrigin);
+let dashboardOrigin;
+try {
+  dashboardOrigin = new URL(DASHBOARD_URL).origin;
+} catch {
+  throw new Error('DASHBOARD_URL must be a full URL, e.g. https://your-dashboard.vercel.app');
 }
 
-// ---------- signed state ----------
+const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
+const WEBHOOK_FIELDS = 'messages,comments';
+const REQUIRED_SCOPES = ['instagram_basic', 'instagram_manage_messages', 'instagram_manage_comments'];
+const STATE_TTL_MS = 10 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RECONNECT_WINDOW_MS = 10 * DAY_MS;
+
+// ---------- signed, single-use state ----------
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 const sign = (data) => crypto.createHmac('sha256', STATE_SECRET).update(data).digest('base64url');
@@ -45,15 +49,13 @@ function createState(userId) {
   return `${payload}.${sign(payload)}`;
 }
 
-// Nonces already used, kept until their state would have expired anyway.
-const usedNonces = new Map();
+const usedNonces = new Map(); // nonce -> expiry
 
 function verifyState(state) {
   if (typeof state !== 'string' || !state.includes('.')) return null;
   const [payload, sig] = state.split('.');
-  const expected = sign(payload);
   const a = Buffer.from(sig || '');
-  const b = Buffer.from(expected);
+  const b = Buffer.from(sign(payload));
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   let data;
   try {
@@ -99,30 +101,20 @@ function rateLimit(req, res, next) {
   entry.count += 1;
   if (entry.count > RATE_LIMIT) {
     res.set('Retry-After', String(Math.ceil((entry.start + RATE_WINDOW_MS - now) / 1000)));
-    const isCallback = `${req.baseUrl}${req.path}` === '/oauth/callback';
-    if (isCallback && dashboardOrigin) return redirectToDashboard(res, { error: 'rate_limited' });
+    if (`${req.baseUrl}${req.path}` === '/oauth/callback') return redirectToDashboard(res, { error: 'rate_limited' });
     return res.status(429).json({ error: 'rate_limited' });
   }
   next();
 }
 
-// Periodic cleanup of in-memory maps.
 setInterval(() => {
   const now = Date.now();
   for (const [ip, e] of hits) if (now - e.start >= RATE_WINDOW_MS) hits.delete(ip);
   for (const [n, exp] of usedNonces) if (now > exp) usedNonces.delete(n);
 }, 5 * 60 * 1000).unref();
 
-function requireConfigured(req, res, next) {
-  if (oauthConfigured()) return next();
-  console.error('OAuth not configured: set IG_APP_ID, IG_APP_SECRET, OAUTH_REDIRECT_URI, STATE_SECRET, DASHBOARD_URL');
-  if (req.path === '/oauth/callback') return res.status(503).send('Instagram connect is not configured.');
-  return res.status(503).json({ error: 'not_configured' });
-}
-
 async function requireUser(req, res, next) {
-  const header = req.get('authorization') || '';
-  const match = header.match(/^Bearer\s+(.+)$/i);
+  const match = (req.get('authorization') || '').match(/^Bearer\s+(.+)$/i);
   if (!match) return res.status(401).json({ error: 'unauthorized' });
   const { data, error } = await supabase.auth.getUser(match[1]);
   if (error || !data || !data.user) return res.status(401).json({ error: 'unauthorized' });
@@ -136,74 +128,88 @@ function redirectToDashboard(res, params) {
   return res.redirect(303, url.toString());
 }
 
-// ---------- Instagram API helpers (errors never include tokens) ----------
+// ---------- Graph API helpers (errors never include tokens) ----------
 
-async function igFetch(url, options, label) {
+async function graph(url, options, label) {
   const r = await fetch(url, options);
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const msg = (data && (data.error_message || (data.error && data.error.message))) || `HTTP ${r.status}`;
-    throw new Error(`${label} failed: ${msg}`);
+  if (!r.ok || data.error) {
+    const e = data && data.error;
+    throw new Error(`${label} failed: ${(e && e.message) || `HTTP ${r.status}`}`);
   }
   return data;
 }
 
+// GET /oauth/access_token (code exchange). Returns a Business Integration System User
+// Access Token for Unified Login configurations.
 async function exchangeCode(code) {
-  const body = new URLSearchParams({
-    client_id: IG_APP_ID,
-    client_secret: IG_APP_SECRET,
-    grant_type: 'authorization_code',
-    redirect_uri: OAUTH_REDIRECT_URI,
-    code,
-  });
-  const data = await igFetch('https://api.instagram.com/oauth/access_token', { method: 'POST', body }, 'code exchange');
-  const row = Array.isArray(data.data) ? data.data[0] : data;
-  if (!row || !row.access_token) throw new Error('code exchange failed: no token returned');
-  return row.access_token;
+  const url = new URL(`${GRAPH}/oauth/access_token`);
+  url.searchParams.set('client_id', META_APP_ID);
+  url.searchParams.set('client_secret', APP_SECRET);
+  url.searchParams.set('redirect_uri', OAUTH_REDIRECT_URI);
+  url.searchParams.set('code', code);
+  const data = await graph(url, {}, 'code exchange');
+  if (!data.access_token) throw new Error('code exchange failed: no token returned');
+  return { token: data.access_token, expiresIn: Number(data.expires_in) || 0 };
 }
 
-async function longLivedToken(shortToken) {
-  const url = new URL('https://graph.instagram.com/access_token');
-  url.searchParams.set('grant_type', 'ig_exchange_token');
-  url.searchParams.set('client_secret', IG_APP_SECRET);
-  url.searchParams.set('access_token', shortToken);
-  const data = await igFetch(url, {}, 'long-lived exchange');
+// GET /debug_token with an app access token: validity, expiry (0 = never) and granted scopes.
+async function inspectToken(token) {
+  const url = new URL(`${GRAPH}/debug_token`);
+  url.searchParams.set('input_token', token);
+  url.searchParams.set('access_token', `${META_APP_ID}|${APP_SECRET}`);
+  const { data } = await graph(url, {}, 'token inspect');
+  if (!data) throw new Error('token inspect failed: empty response');
+  return {
+    isValid: data.is_valid === true,
+    expiresAt: Number(data.expires_at) > 0 ? new Date(Number(data.expires_at) * 1000).toISOString() : null,
+    scopes: Array.isArray(data.scopes) ? data.scopes : null,
+  };
+}
+
+// Only used if the configuration issues short-lived User access tokens instead of
+// system-user tokens: GET /oauth/access_token?grant_type=fb_exchange_token (about 60 days).
+async function longLivedUserToken(token) {
+  const url = new URL(`${GRAPH}/oauth/access_token`);
+  url.searchParams.set('grant_type', 'fb_exchange_token');
+  url.searchParams.set('client_id', META_APP_ID);
+  url.searchParams.set('client_secret', APP_SECRET);
+  url.searchParams.set('fb_exchange_token', token);
+  const data = await graph(url, {}, 'long-lived exchange');
   if (!data.access_token) throw new Error('long-lived exchange failed: no token returned');
-  return { token: data.access_token, expiresAt: expiryFrom(data.expires_in) };
+  return data.access_token;
 }
 
-async function refreshToken(token) {
-  const url = new URL('https://graph.instagram.com/refresh_access_token');
-  url.searchParams.set('grant_type', 'ig_refresh_token');
-  url.searchParams.set('access_token', token);
-  const data = await igFetch(url, {}, 'token refresh');
-  if (!data.access_token) throw new Error('token refresh failed: no token returned');
-  return { token: data.access_token, expiresAt: expiryFrom(data.expires_in) };
+const auth = (token) => ({ headers: { Authorization: `Bearer ${token}` } });
+
+async function fetchClientBusinessId(token) {
+  const url = new URL(`${GRAPH}/me`);
+  url.searchParams.set('fields', 'client_business_id');
+  const data = await graph(url, auth(token), 'business lookup');
+  return data.client_business_id ? String(data.client_business_id) : null;
 }
 
-function expiryFrom(expiresIn) {
-  const secs = Number(expiresIn) > 0 ? Number(expiresIn) : 60 * DAY_MS / 1000;
-  return new Date(Date.now() + secs * 1000).toISOString();
+// GET /me/assigned_instagram_accounts?fields=id,username
+async function fetchInstagramAccounts(token) {
+  const url = new URL(`${GRAPH}/me/assigned_instagram_accounts`);
+  url.searchParams.set('fields', 'id,username');
+  const data = await graph(url, auth(token), 'instagram account lookup');
+  return (data.data || []).filter((a) => a && a.id).map((a) => ({ igUserId: String(a.id), username: a.username || null }));
 }
 
-async function fetchProfile(token) {
-  const url = new URL(`https://graph.instagram.com/${GRAPH_VERSION}/me`);
-  url.searchParams.set('fields', 'user_id,username');
-  const data = await igFetch(url, { headers: { Authorization: `Bearer ${token}` } }, 'profile lookup');
-  if (!data.user_id) throw new Error('profile lookup failed: no user_id');
-  return { igUserId: String(data.user_id), username: data.username || null };
-}
-
+// POST /{ig-account-id}/subscribed_apps?subscribed_fields=messages,comments
 async function subscribeWebhooks(igUserId, token) {
-  const url = new URL(`https://graph.instagram.com/${GRAPH_VERSION}/${igUserId}/subscribed_apps`);
-  url.searchParams.set('subscribed_fields', 'messages,comments');
-  await igFetch(url, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }, 'webhook subscribe');
+  const url = new URL(`${GRAPH}/${igUserId}/subscribed_apps`);
+  url.searchParams.set('subscribed_fields', WEBHOOK_FIELDS);
+  await graph(url, { method: 'POST', ...auth(token) }, 'webhook subscribe');
 }
 
 async function unsubscribeWebhooks(igUserId, token) {
-  const url = new URL(`https://graph.instagram.com/${GRAPH_VERSION}/${igUserId}/subscribed_apps`);
-  await igFetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } }, 'webhook unsubscribe');
+  const url = new URL(`${GRAPH}/${igUserId}/subscribed_apps`);
+  await graph(url, { method: 'DELETE', ...auth(token) }, 'webhook unsubscribe');
 }
+
+const expiringSoon = (iso) => Boolean(iso) && new Date(iso).getTime() - Date.now() < RECONNECT_WINDOW_MS;
 
 // ---------- routes ----------
 
@@ -211,33 +217,55 @@ function mountOAuth(app) {
   app.use('/oauth', rateLimit);
   app.use(['/oauth/start', '/oauth/disconnect'], cors);
 
-  // 1) Dashboard asks for the Instagram authorize URL.
-  app.post('/oauth/start', requireConfigured, requireUser, (req, res) => {
-    const url = new URL('https://www.instagram.com/oauth/authorize');
-    url.searchParams.set('client_id', IG_APP_ID);
+  // 1) Dashboard asks for the Facebook Login for Business URL (Unified Login configuration).
+  app.post('/oauth/start', requireUser, (req, res) => {
+    const url = new URL('https://www.facebook.com/dialog/oauth');
+    url.searchParams.set('client_id', META_APP_ID);
+    url.searchParams.set('config_id', LOGIN_CONFIG_ID);
+    url.searchParams.set('display', 'popup');
+    url.searchParams.set('override_default_response_type', 'true');
     url.searchParams.set('redirect_uri', OAUTH_REDIRECT_URI);
     url.searchParams.set('response_type', 'code');
-    url.searchParams.set('scope', SCOPES);
     url.searchParams.set('state', createState(req.user.id));
+    url.searchParams.set('prompt', 'login');
     res.json({ url: url.toString() });
   });
 
-  // 2) Instagram redirects the user back here.
-  app.get('/oauth/callback', requireConfigured, async (req, res) => {
+  // 2) Meta redirects the user back here.
+  app.get('/oauth/callback', async (req, res) => {
     const state = verifyState(req.query.state);
     if (!state) return redirectToDashboard(res, { error: 'state' });
-    if (req.query.error) return redirectToDashboard(res, { error: 'denied' });
+    if (req.query.error || req.query.error_code) return redirectToDashboard(res, { error: 'denied' });
     const code = typeof req.query.code === 'string' ? req.query.code.replace(/#_$/, '') : '';
     if (!code) return redirectToDashboard(res, { error: 'denied' });
 
     const userId = state.u;
     let step = 'exchange';
     try {
-      const shortToken = await exchangeCode(code);
-      const { token, expiresAt } = await longLivedToken(shortToken);
+      let { token, expiresIn } = await exchangeCode(code);
+
+      step = 'token';
+      let info = await inspectToken(token);
+      // A short-lived User token (config set to User access tokens) gets extended to ~60 days.
+      // System-user tokens (the Unified Login default) need no exchange.
+      if (expiresIn > 0 && expiresIn < 2 * DAY_MS / 1000) {
+        token = await longLivedUserToken(token);
+        info = await inspectToken(token);
+      }
+      if (!info.isValid) throw new Error('token inspect: token not valid');
+      if (info.scopes && !REQUIRED_SCOPES.every((s) => info.scopes.includes(s))) {
+        console.warn('OAuth connect refused: required permissions not granted');
+        return redirectToDashboard(res, { error: 'permissions' });
+      }
 
       step = 'profile';
-      const { igUserId, username } = await fetchProfile(token);
+      const igAccounts = await fetchInstagramAccounts(token);
+      if (igAccounts.length === 0) return redirectToDashboard(res, { error: 'no_account' });
+      const { igUserId, username } = igAccounts[0]; // connect only the first one
+      const clientBusinessId = await fetchClientBusinessId(token).catch((e) => {
+        console.warn('Client business lookup skipped:', e.message);
+        return null;
+      });
 
       step = 'save';
       const { data: existing, error: findErr } = await supabase
@@ -254,7 +282,13 @@ function mountOAuth(app) {
       const { data: account, error: upErr } = await supabase
         .from('accounts')
         .upsert(
-          { ig_user_id: igUserId, owner_id: userId, username, token_expires_at: expiresAt },
+          {
+            ig_user_id: igUserId,
+            owner_id: userId,
+            username,
+            token_expires_at: info.expiresAt,
+            needs_reconnect: expiringSoon(info.expiresAt),
+          },
           { onConflict: 'ig_user_id' },
         )
         .select('id')
@@ -265,9 +299,11 @@ function mountOAuth(app) {
         {
           account_id: account.id,
           access_token: token,
-          provider: 'instagram',
-          token_expires_at: expiresAt,
+          provider: 'facebook',
+          token_expires_at: info.expiresAt,
           token_refreshed_at: new Date().toISOString(),
+          client_business_id: clientBusinessId,
+          config_id: LOGIN_CONFIG_ID,
         },
         { onConflict: 'account_id' },
       );
@@ -276,8 +312,10 @@ function mountOAuth(app) {
       step = 'subscribe';
       await subscribeWebhooks(igUserId, token);
 
-      console.log('OAuth connect ok for account', account.id);
-      return redirectToDashboard(res, { connected: '1' });
+      console.log('OAuth connect ok for account', account.id, '- instagram accounts granted:', igAccounts.length);
+      const params = { connected: '1' };
+      if (igAccounts.length > 1) params.note = 'multiple';
+      return redirectToDashboard(res, params);
     } catch (err) {
       console.error('OAuth callback error at', step, '-', err.message);
       return redirectToDashboard(res, { error: step });
@@ -285,19 +323,19 @@ function mountOAuth(app) {
   });
 
   // 3) Dashboard disconnects every Instagram account the user owns.
-  app.delete('/oauth/disconnect', requireConfigured, requireUser, async (req, res) => {
+  app.delete('/oauth/disconnect', requireUser, async (req, res) => {
     try {
       const { data: accounts, error } = await supabase
         .from('accounts')
-        .select('id, ig_user_id, account_secrets(access_token, provider)')
+        .select('id, ig_user_id, account_secrets(access_token)')
         .eq('owner_id', req.user.id);
       if (error) throw new Error(`account lookup failed: ${error.message}`);
       if (!accounts || accounts.length === 0) return res.json({ ok: true, removed: 0 });
 
-      // Best effort: stop webhooks for Instagram-Login tokens before deleting.
+      // Best effort: stop webhooks before deleting.
       for (const a of accounts) {
         const s = Array.isArray(a.account_secrets) ? a.account_secrets[0] : a.account_secrets;
-        if (s && s.provider === 'instagram') {
+        if (s && s.access_token) {
           await unsubscribeWebhooks(a.ig_user_id, s.access_token).catch((e) =>
             console.warn('Webhook unsubscribe skipped:', e.message),
           );
@@ -320,48 +358,50 @@ function mountOAuth(app) {
   });
 }
 
-// ---------- daily token refresh ----------
+// ---------- daily token check ----------
+// Unified Login system-user tokens default to never expiring and cannot be extended without the
+// business_management permission (system_user_access_tokens API). So instead of refreshing, this
+// job inspects each token and flags the account "Reconnect needed" when the token is invalid or
+// expires within 10 days. The user then reconnects from the dashboard.
 
-async function refreshExpiringTokens() {
-  if (!IG_APP_ID) return; // OAuth not set up, nothing to refresh
-  const now = Date.now();
+async function checkTokens() {
   const { data, error } = await supabase
     .from('account_secrets')
     .select('account_id, access_token')
-    .eq('provider', 'instagram')
-    .lt('token_refreshed_at', new Date(now - DAY_MS).toISOString())
-    .lt('token_expires_at', new Date(now + 10 * DAY_MS).toISOString())
-    .gt('token_expires_at', new Date(now).toISOString());
+    .eq('provider', 'facebook');
   if (error) {
-    console.error('Token refresh query failed:', error.message);
+    console.error('Token check query failed:', error.message);
     return;
   }
 
   let ok = 0;
+  let flagged = 0;
   let failed = 0;
   for (const row of data || []) {
     try {
-      const { token, expiresAt } = await refreshToken(row.access_token);
+      const info = await inspectToken(row.access_token);
+      const needsReconnect = !info.isValid || expiringSoon(info.expiresAt);
       const { error: e1 } = await supabase
         .from('account_secrets')
-        .update({ access_token: token, token_expires_at: expiresAt, token_refreshed_at: new Date().toISOString() })
+        .update({ token_expires_at: info.expiresAt })
         .eq('account_id', row.account_id);
       if (e1) throw new Error(e1.message);
       const { error: e2 } = await supabase
         .from('accounts')
-        .update({ token_expires_at: expiresAt })
+        .update({ token_expires_at: info.expiresAt, needs_reconnect: needsReconnect })
         .eq('id', row.account_id);
       if (e2) throw new Error(e2.message);
-      ok += 1;
+      if (needsReconnect) flagged += 1;
+      else ok += 1;
     } catch {
       failed += 1;
     }
   }
-  console.log(`Token refresh: ${ok} refreshed, ${failed} failed, ${(data || []).length} due`);
+  console.log(`Token check: ${ok} ok, ${flagged} need reconnect, ${failed} failed`);
 }
 
 function startTokenRefreshJob() {
-  const run = () => refreshExpiringTokens().catch((e) => console.error('Token refresh job error:', e.message));
+  const run = () => checkTokens().catch((e) => console.error('Token check job error:', e.message));
   setTimeout(run, 60 * 1000).unref(); // shortly after boot
   setInterval(run, DAY_MS).unref();
 }
