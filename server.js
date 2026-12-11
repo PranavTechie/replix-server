@@ -1,4 +1,4 @@
-// Replix - Instagram webhook server. Reply rules live in Supabase.
+// Rejoinder - Instagram webhook server. Reply rules live in Supabase.
 const fs = require('fs');
 const express = require('express');
 const crypto = require('crypto');
@@ -7,20 +7,23 @@ const crypto = require('crypto');
 if (typeof process.loadEnvFile === 'function' && fs.existsSync('.env')) process.loadEnvFile('.env');
 
 const supabase = require('./supabase');
+const { mountOAuth, startTokenRefreshJob } = require('./oauth');
 
 const {
   VERIFY_TOKEN,
   APP_SECRET,
+  IG_APP_SECRET,
   GRAPH_VERSION = 'v24.0',
   PORT = 3000,
 } = process.env;
 
 const app = express();
+app.set('trust proxy', 1); // Render/Vercel sit behind one proxy; needed for per-IP rate limiting
 
 // Keep the raw body so we can verify Meta's signature.
 app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
-app.get('/', (_req, res) => res.send('Replix server is running'));
+app.get('/', (_req, res) => res.send('Rejoinder server is running'));
 
 // 1) Meta calls this once to verify your webhook.
 app.get('/webhook', (req, res) => {
@@ -33,19 +36,26 @@ app.get('/webhook', (req, res) => {
   return res.sendStatus(403);
 });
 
+// Webhooks may be signed with the Meta app secret (APP_SECRET) or, for Instagram Login apps,
+// the Instagram app secret (IG_APP_SECRET). Accept either one that is configured.
 function validSignature(req) {
-  if (!APP_SECRET) return true; // skip only if you did not set a secret
+  const secrets = [APP_SECRET, IG_APP_SECRET].filter(Boolean);
+  if (secrets.length === 0) return true; // skip only if you did not set a secret
   const header = req.get('x-hub-signature-256');
   if (!header) return false;
-  const expected = 'sha256=' + crypto.createHmac('sha256', APP_SECRET).update(req.rawBody).digest('hex');
   const a = Buffer.from(header);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  return secrets.some((secret) => {
+    const b = Buffer.from('sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex'));
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  });
 }
 
 // Returns null on success, or an error string on failure.
+// Instagram Login tokens (provider 'instagram') only work on graph.instagram.com;
+// Facebook Login tokens (provider 'facebook', the original setup) use graph.facebook.com.
 async function sendMessage(account, recipient, text) {
-  const url = `https://graph.facebook.com/${GRAPH_VERSION}/${account.ig_user_id}/messages`;
+  const host = account.provider === 'instagram' ? 'graph.instagram.com' : 'graph.facebook.com';
+  const url = `https://${host}/${GRAPH_VERSION}/${account.ig_user_id}/messages`;
   try {
     const r = await fetch(url, {
       method: 'POST',
@@ -64,13 +74,18 @@ async function sendMessage(account, recipient, text) {
 async function getAccount(igUserId) {
   const { data, error } = await supabase
     .from('accounts')
-    .select('id, ig_user_id, account_secrets(access_token)')
+    .select('id, ig_user_id, account_secrets(access_token, provider)')
     .eq('ig_user_id', igUserId)
     .maybeSingle();
   if (error) throw new Error(`account lookup failed: ${error.message}`);
   if (!data) return null;
   const secret = Array.isArray(data.account_secrets) ? data.account_secrets[0] : data.account_secrets;
-  return { id: data.id, ig_user_id: data.ig_user_id, access_token: secret ? secret.access_token : null };
+  return {
+    id: data.id,
+    ig_user_id: data.ig_user_id,
+    access_token: secret ? secret.access_token : null,
+    provider: secret ? secret.provider : null,
+  };
 }
 
 async function getActiveRules(accountId, triggerType) {
@@ -144,6 +159,9 @@ async function handleIncoming({ igUserId, triggerType, externalId, text, postId,
   await finishEvent(eventId, sendError);
 }
 
+// Instagram connect / disconnect for dashboard users.
+mountOAuth(app);
+
 // 2) Meta sends DMs and comments here.
 app.post('/webhook', (req, res) => {
   if (!validSignature(req)) return res.sendStatus(403);
@@ -160,7 +178,7 @@ app.post('/webhook', (req, res) => {
       const ourId = (m.recipient && m.recipient.id) || entry.id;
       if (!msg || msg.is_echo || !msg.text || !msg.mid || !senderId) continue;
       if (senderId === ourId || senderId === entry.id) continue; // our own messages
-      console.log('DM from', senderId, ':', msg.text);
+      console.log('DM received', msg.mid); // never log message text or sender ids
       handleIncoming({
         igUserId: ourId,
         triggerType: 'dm',
@@ -177,7 +195,7 @@ app.post('/webhook', (req, res) => {
       const { id: commentId, text, from, media } = c.value;
       if (!commentId || !text) continue;
       if (from && from.id === entry.id) continue; // our own comments
-      console.log('Comment', commentId, ':', text);
+      console.log('Comment received', commentId); // never log comment text
       handleIncoming({
         igUserId: entry.id,
         triggerType: 'comment',
@@ -191,7 +209,8 @@ app.post('/webhook', (req, res) => {
 });
 
 app.listen(PORT, async () => {
-  console.log('Replix server listening on', PORT);
+  console.log('Rejoinder server listening on', PORT);
+  startTokenRefreshJob();
   const { count, error } = await supabase
     .from('rules')
     .select('id', { count: 'exact', head: true })
